@@ -1,6 +1,6 @@
 # StranglerKit
 
-[![CI](https://github.com/pratikghag1089/StranglerKit/actions/workflows/ci.yml/badge.svg)](https://github.com/pratikghag1089/StranglerKit/actions/workflows/ci.yml)
+[![CI](https://github.com/pratikcghag/StranglerKit/actions/workflows/ci.yml/badge.svg)](https://github.com/pratikcghag/StranglerKit/actions/workflows/ci.yml)
 [![.NET 9](https://img.shields.io/badge/.NET-9.0-512BD4)](https://dotnet.microsoft.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
 
