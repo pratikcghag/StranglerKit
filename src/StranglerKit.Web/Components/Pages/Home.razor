@@ -1,0 +1,212 @@
+﻿@page "/"
+@using StranglerKit.Core.Models
+@using StranglerKit.Core.Proxy
+@inject ShadowTrafficCoordinator Coordinator
+
+<div class="sk-shell">
+    <header class="sk-header">
+        <div class="sk-brand">
+            <span class="sk-dot @(_snapshot.CircuitTripped ? "dot-err" : "dot-ok")"></span>
+            <div>
+                <h1>StranglerKit</h1>
+                <p>Legacy ERP Strangler-Fig &amp; Shadow-Traffic Parity Proxy (.NET 9 · Blazor · Semantic JSON Diff · Auto-Rollback)</p>
+            </div>
+        </div>
+        <div class="sk-actions">
+            <button class="btn btn-primary" disabled="@_busy" @onclick="() => RunBurstAsync(35)">
+                Send Live Traffic (+35 Reqs)
+            </button>
+            <button class="btn @(_snapshot.DriftBugInjected ? "btn-danger" : "btn-secondary")" disabled="@_busy" @onclick="ToggleDriftBug">
+                @(_snapshot.DriftBugInjected ? "Modern Bug: INJECTED (Click to Fix)" : "Inject Modern Rounding Bug")
+            </button>
+            <button class="btn btn-ghost" disabled="@_busy" @onclick="ResetAll">
+                Reset
+            </button>
+        </div>
+    </header>
+
+    @if (_snapshot.CircuitTripped)
+    {
+        <div class="sk-alert">
+            <strong>CIRCUIT BREAKER TRIPPED — AUTO-ROLLBACK ACTIVE:</strong>
+            @(_snapshot.RollbackHistory.FirstOrDefault()?.Reason ?? "Parity fell below threshold; traffic snapped back to 0% Legacy.")
+        </div>
+    }
+
+    <section class="sk-controls">
+        <div class="control-block">
+            <label>Canary Traffic Split (Modern .NET 9 Weight): <strong>@(_snapshot.CanaryWeightPercent)% Modern / @(100 - _snapshot.CanaryWeightPercent)% Legacy</strong></label>
+            <div class="weight-buttons">
+                @foreach (var pct in new[] { 0, 10, 25, 50, 100 })
+                {
+                    <button class="pill @(_snapshot.CanaryWeightPercent == pct ? "active" : "")" @onclick="() => SetWeight(pct)">@(pct)%</button>
+                }
+            </div>
+        </div>
+        <div class="control-block">
+            <label>Auto-Rollback Threshold: <strong>@(_snapshot.MinParityThresholdPercent.ToString("0.0"))% parity</strong></label>
+            <span class="muted">If rolling parity drops below threshold after 10+ requests, traffic snaps to 0% Legacy automatically.</span>
+        </div>
+    </section>
+
+    <section class="sk-kpis">
+        <div class="kpi-card">
+            <span class="kpi-label">Semantic Parity</span>
+            <span class="kpi-value @(_snapshot.ParityPercent >= _snapshot.MinParityThresholdPercent ? "text-ok" : "text-err")">@_snapshot.ParityPercent.ToString("0.0")%</span>
+            <span class="kpi-sub">@_snapshot.ExactMatches matched · @_snapshot.SemanticDrifts drifted · @_snapshot.ModernFaults 5xx</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">Active Canary Route</span>
+            <span class="kpi-value text-accent">@(_snapshot.CanaryWeightPercent)%</span>
+            <span class="kpi-sub">@(_snapshot.CircuitTripped ? "Auto-rolled back to Legacy" : "Live strangler-fig split")</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">Legacy Avg Latency</span>
+            <span class="kpi-value text-warn">@_snapshot.AvgLegacyLatencyMs.ToString("0.0") ms</span>
+            <span class="kpi-sub">Monolith ERP baseline</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">Modern .NET 9 Latency</span>
+            <span class="kpi-value text-ok">@_snapshot.AvgModernLatencyMs.ToString("0.0") ms</span>
+            <span class="kpi-sub">@(SpeedupLabel()) faster than Legacy</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">Total Shadowed Reqs</span>
+            <span class="kpi-value">@_snapshot.TotalRequests</span>
+            <span class="kpi-sub">@_snapshot.RollbackHistory.Count auto-rollback event(s)</span>
+        </div>
+    </section>
+
+    <section class="sk-grid">
+        <div class="sk-panel">
+            <div class="panel-head">
+                <div>
+                    <h2>Live Shadow-Diff Stream</h2>
+                    <span class="panel-sub">Volatile fields (<code>traceId</code>, <code>generatedAtUtc</code>, <code>serverNode</code>) ignored automatically</span>
+                </div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Job / Route</th>
+                            <th>Served By</th>
+                            <th class="num">Legacy</th>
+                            <th class="num">Modern</th>
+                            <th>Verdict</th>
+                            <th>Field-Level Semantic Diff</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var item in _snapshot.RecentComparisons.Take(12))
+                        {
+                            <tr>
+                                <td>
+                                    <div class="mono">@item.JobId</div>
+                                    <div class="muted">@item.Route</div>
+                                </td>
+                                <td><span class="badge @(item.ServedBy == TrafficTarget.Modern ? "badge-info" : "badge-neutral")">@item.ServedBy</span></td>
+                                <td class="num mono">@(item.LegacyLatencyMs) ms</td>
+                                <td class="num mono text-ok">@(item.ModernLatencyMs) ms</td>
+                                <td>
+                                    <span class="badge @(item.Verdict == ParityVerdict.ExactMatch ? "badge-ok" : "badge-err")">
+                                        @(item.Verdict == ParityVerdict.ExactMatch ? "Exact Parity" : "Semantic Drift")
+                                    </span>
+                                </td>
+                                <td>
+                                    @if (item.Differences.Count == 0)
+                                    {
+                                        <span class="muted">Zero semantic diff</span>
+                                    }
+                                    else
+                                    {
+                                        @foreach (var d in item.Differences.Take(2))
+                                        {
+                                            <div class="diff-line mono">@d.JsonPath: <span class="text-warn">@d.LegacyValue</span> → <span class="text-err">@d.ModernValue</span></div>
+                                        }
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="sk-panel">
+            <div class="panel-head">
+                <div>
+                    <h2>Circuit-Breaker &amp; Rollback Log</h2>
+                    <span class="panel-sub">Automated production safety audit trail</span>
+                </div>
+            </div>
+            @if (_snapshot.RollbackHistory.Count == 0)
+            {
+                <div class="empty-box">
+                    No rollbacks triggered yet. Click <strong>Inject Modern Rounding Bug</strong> and <strong>Send Live Traffic</strong> to watch the circuit breaker snap traffic back to Legacy automatically.
+                </div>
+            }
+            else
+            {
+                <div class="rb-list">
+                    @foreach (var rb in _snapshot.RollbackHistory)
+                    {
+                        <div class="rb-card">
+                            <div class="rb-top">
+                                <span class="badge badge-err">AUTO-ROLLBACK</span>
+                                <span class="mono muted">@rb.TimestampUtc.ToString("HH:mm:ss") UTC</span>
+                            </div>
+                            <p>@rb.Reason</p>
+                        </div>
+                    }
+                </div>
+            }
+        </div>
+    </section>
+</div>
+
+@code {
+    private MigrationSnapshot _snapshot = default!;
+    private bool _busy;
+
+    protected override void OnInitialized() => _snapshot = Coordinator.GetSnapshot();
+
+    private async Task RunBurstAsync(int count)
+    {
+        _busy = true;
+        try
+        {
+            _snapshot = await Coordinator.RunTrafficBurstAsync(count);
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private void SetWeight(int pct)
+    {
+        Coordinator.SetCanaryWeight(pct);
+        _snapshot = Coordinator.GetSnapshot();
+    }
+
+    private void ToggleDriftBug()
+    {
+        Coordinator.SetDriftBugInjected(!_snapshot.DriftBugInjected);
+        _snapshot = Coordinator.GetSnapshot();
+    }
+
+    private void ResetAll()
+    {
+        Coordinator.Reset();
+        Coordinator.SetCanaryWeight(25);
+        _snapshot = Coordinator.GetSnapshot();
+    }
+
+    private string SpeedupLabel()
+    {
+        if (_snapshot.AvgModernLatencyMs <= 0.1) return "—";
+        var ratio = _snapshot.AvgLegacyLatencyMs / _snapshot.AvgModernLatencyMs;
+        return $"{ratio:0.0}x";
+    }
+}
