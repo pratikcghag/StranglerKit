@@ -59,4 +59,21 @@ public sealed class SemanticJsonDiffEngineTests
         Assert.Equal("$.currency", diff.JsonPath);
         Assert.Null(diff.ModernValue);
     }
+
+    [Fact]
+    public void Compare_KeepsLongValuesOutOfTheResult()
+    {
+        var result = new SemanticJsonDiffEngine().Compare($$"""{"a":"{{new string('x', 5000)}}"}""", "not json");
+
+        Assert.False(result.IsMatch);
+        Assert.All(result.Differences, d => Assert.True(d.LegacyValue!.Length < 250));
+    }
+
+    [Fact]
+    public void Compare_ShowsSmallNumericDifferences()
+    {
+        var diff = Assert.Single(new SemanticJsonDiffEngine().Compare("""{"rate":1.00001}""", """{"rate":1.00002}""").Differences);
+
+        Assert.Equal(("1.00001", "1.00002"), (diff.LegacyValue, diff.ModernValue));
+    }
 }

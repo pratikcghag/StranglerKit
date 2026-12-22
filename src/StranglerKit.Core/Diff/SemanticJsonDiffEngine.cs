@@ -9,6 +9,8 @@ namespace StranglerKit.Core.Diff;
 /// </summary>
 public sealed class SemanticJsonDiffEngine
 {
+    private const int MaxValueLength = 200;
+
     public DiffResult Compare(string legacyJson, string modernJson, MigrationPolicy? policy = null)
     {
         policy ??= new MigrationPolicy();
@@ -26,8 +28,15 @@ public sealed class SemanticJsonDiffEngine
             diffs.Add(new FieldDiff("$", legacyJson, modernJson, $"Invalid JSON payload: {ex.Message}"));
         }
 
-        return new DiffResult(diffs.Count == 0, diffs);
+        return new DiffResult(diffs.Count == 0, diffs.ConvertAll(Shorten));
     }
+
+    /// <summary>Keeps whole payloads out of memory and off the dashboard.</summary>
+    private static FieldDiff Shorten(FieldDiff diff) =>
+        diff with { LegacyValue = Shorten(diff.LegacyValue), ModernValue = Shorten(diff.ModernValue) };
+
+    private static string? Shorten(string? value) =>
+        value is { Length: > MaxValueLength } ? value[..MaxValueLength] + "..." : value;
 
     private static void CompareElement(
         string path,
@@ -80,8 +89,8 @@ public sealed class SemanticJsonDiffEngine
         MigrationPolicy policy,
         List<FieldDiff> diffs)
     {
-        var legacyProps = legacy.EnumerateObject().ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal);
-        var modernProps = modern.EnumerateObject().ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal);
+        var legacyProps = ReadProperties(legacy);
+        var modernProps = ReadProperties(modern);
 
         var allNames = new HashSet<string>(legacyProps.Keys, StringComparer.Ordinal);
         allNames.UnionWith(modernProps.Keys);
@@ -108,6 +117,15 @@ public sealed class SemanticJsonDiffEngine
                 CompareElement(childPath, lVal, mVal, policy, diffs);
             }
         }
+    }
+
+    /// <summary>When a name is repeated the last value wins, as in most JSON readers.</summary>
+    private static Dictionary<string, JsonElement> ReadProperties(JsonElement element)
+    {
+        var properties = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var property in element.EnumerateObject())
+            properties[property.Name] = property.Value;
+        return properties;
     }
 
     private static void CompareArray(
@@ -143,7 +161,7 @@ public sealed class SemanticJsonDiffEngine
         {
             if (Math.Abs(lDec - mDec) > tolerance)
             {
-                diffs.Add(new FieldDiff(path, lDec.ToString("0.####"), mDec.ToString("0.####"), $"Numeric drift of {mDec - lDec:+0.####;-0.####;0}"));
+                diffs.Add(new FieldDiff(path, legacy.GetRawText(), modern.GetRawText(), $"Numeric drift of {mDec - lDec:+0.############;-0.############;0}"));
             }
             return;
         }

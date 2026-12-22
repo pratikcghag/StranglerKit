@@ -151,6 +151,69 @@ public sealed class HttpProxyTests
     }
 
     [Fact]
+    public async Task RepeatedJsonKeys_AreStillCompared()
+    {
+        await using var setup = await Setup.StartAsync(Json("""{"a":1,"a":2}"""), Json("""{"a":1,"a":3}"""));
+
+        await setup.Client.GetStringAsync("/proxy/jobs/1");
+
+        Assert.Equal(1, (await setup.WaitForAsync(s => s.TotalRequests == 1)).SemanticDrifts);
+    }
+
+    [Fact]
+    public async Task ModernThatBreaksOffMidResponse_CountsAsAFault()
+    {
+        await using var setup = await Setup.StartAsync(Json("{}"), async context =>
+        {
+            context.Response.ContentLength = 100;
+            await context.Response.WriteAsync("{");
+            await context.Response.Body.FlushAsync();
+            await Task.Delay(200);
+            context.Abort();
+        });
+
+        await setup.Client.GetStringAsync("/proxy/jobs/1");
+
+        Assert.Equal(1, (await setup.WaitForAsync(s => s.TotalRequests == 1)).ModernFaults);
+    }
+
+    [Fact]
+    public async Task CanaryAnswerThatBreaksOff_CountsAsAFault()
+    {
+        await using var setup = await Setup.StartAsync(Json("{}"), async context =>
+        {
+            context.Response.ContentLength = 100;
+            await context.Response.WriteAsync("{");
+            await context.Response.Body.FlushAsync();
+            await Task.Delay(200);
+            context.Abort();
+        }, canaryPercent: 100);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => setup.Client.GetStringAsync("/proxy/jobs/1"));
+
+        Assert.Equal(1, (await setup.WaitForAsync(s => s.TotalRequests == 1)).ModernFaults);
+    }
+
+    [Fact]
+    public async Task ModernThatHangsMidResponse_DoesNotStopLaterComparisons()
+    {
+        await using var setup = await Setup.StartAsync(Json("{}"), async context =>
+        {
+            await Json("{}")(context);
+            await context.Response.Body.FlushAsync();
+            if (context.Request.Path.StartsWithSegments("/hang"))
+                await Task.Delay(Timeout.Infinite, context.RequestAborted);
+        }, timeoutSeconds: 1);
+
+        for (var i = 0; i < 4; i++) await setup.Client.GetStringAsync($"/proxy/hang/{i}");
+        await setup.Client.GetStringAsync("/proxy/jobs/1");
+
+        var snapshot = await setup.WaitForAsync(s => s.TotalRequests == 5);
+        Assert.Equal(4, snapshot.ModernFaults);
+        Assert.Equal(1, snapshot.ExactMatches);
+    }
+
+    [Fact]
     public async Task LegacyOffline_Returns502()
     {
         await using var setup = await Setup.StartAsync(Json("{}"), Json("{}"));
@@ -207,7 +270,7 @@ public sealed class HttpProxyTests
         public HttpClient Client { get; } = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
         public ShadowTrafficCoordinator Coordinator => factory.Services.GetRequiredService<ShadowTrafficCoordinator>();
 
-        public static async Task<Setup> StartAsync(RequestDelegate legacyHandler, RequestDelegate modernHandler, int canaryPercent = 0)
+        public static async Task<Setup> StartAsync(RequestDelegate legacyHandler, RequestDelegate modernHandler, int canaryPercent = 0, int timeoutSeconds = 30)
         {
             var legacy = await Backend.StartAsync(legacyHandler);
             var modern = await Backend.StartAsync(modernHandler);
@@ -215,6 +278,7 @@ public sealed class HttpProxyTests
                 .UseSetting("Proxy:LegacyUrl", legacy.Url)
                 .UseSetting("Proxy:ModernUrl", modern.Url)
                 .UseSetting("Proxy:CanaryPercent", canaryPercent.ToString())
+                .UseSetting("Proxy:TimeoutSeconds", timeoutSeconds.ToString())
                 .UseSetting("Proxy:IgnoredFields:0", "traceId"));
             return new Setup(legacy, modern, factory);
         }

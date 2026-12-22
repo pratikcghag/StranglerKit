@@ -66,6 +66,12 @@ public sealed class ShadowProxy(
         {
             // The caller disconnected, so there is nobody left to answer.
         }
+        catch (IOException) when (target == TrafficTarget.Modern && !context.RequestAborted.IsCancellationRequested)
+        {
+            // Part of the answer is already sent, so it cannot be retried. Count it and drop the connection.
+            coordinator.RecordModernFault(path, 0, timer.ElapsedMilliseconds);
+            context.Abort();
+        }
         finally
         {
             response?.Dispose();

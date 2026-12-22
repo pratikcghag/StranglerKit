@@ -54,13 +54,17 @@ public sealed class ShadowWorker(
         var other = job.ServedBy == TrafficTarget.Legacy ? TrafficTarget.Modern : TrafficTarget.Legacy;
         var timer = Stopwatch.StartNew();
         BackendResult shadow;
+
+        // HttpClient's own timeout ends at the headers, so a body that never finishes would hold this worker.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(options.TimeoutSeconds));
         try
         {
-            using var response = await backends.SendAsync(other, job.Request, body: null, isShadow: true, ct);
-            var body = await ShadowProxy.CopyBodyAsync(response, Stream.Null, options.MaxComparedBytes, ct);
+            using var response = await backends.SendAsync(other, job.Request, body: null, isShadow: true, timeout.Token);
+            var body = await ShadowProxy.CopyBodyAsync(response, Stream.Null, options.MaxComparedBytes, timeout.Token);
             shadow = new BackendResult((int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, body, timer.ElapsedMilliseconds);
         }
-        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException && !ct.IsCancellationRequested)
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
         {
             // A Legacy outage says nothing about Modern, so only a Modern failure counts against parity.
             if (other == TrafficTarget.Modern)

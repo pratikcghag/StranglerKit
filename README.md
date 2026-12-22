@@ -44,7 +44,7 @@ flowchart LR
 
 - **Callers never wait for the comparison.** It runs from a bounded queue after the answer is sent. When the queue is full, comparisons are dropped and counted.
 - **Writes go to Legacy once.** They are never repeated and never sent to Modern.
-- **A failing Modern service is hidden.** On a 5xx or no answer, the same GET is retried on Legacy and the failure counts against parity.
+- **A failing Modern service is hidden.** On a 5xx or no answer, the same GET is retried on Legacy and the failure counts against parity. If Modern breaks off halfway through an answer, the caller sees a dropped connection, because part of it is already sent.
 - **Parity covers the last 100 comparisons.** Raising the canary after a rollback starts a new count.
 
 Each point above has a test in [`HttpProxyTests`](tests/StranglerKit.Tests/HttpProxyTests.cs) that runs against real HTTP servers.
