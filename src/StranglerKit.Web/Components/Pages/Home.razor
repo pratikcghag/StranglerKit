@@ -1,7 +1,10 @@
 ﻿@page "/"
 @using StranglerKit.Core.Models
 @using StranglerKit.Core.Proxy
+@using StranglerKit.Web.Proxy
+@implements IDisposable
 @inject ShadowTrafficCoordinator Coordinator
+@inject ProxyOptions Proxy
 
 <div class="sk-shell">
     <header class="sk-header">
@@ -9,12 +12,21 @@
             <span class="sk-dot @(_snapshot.CircuitTripped ? "dot-err" : "dot-ok")"></span>
             <div>
                 <h1>StranglerKit</h1>
-                <p>Legacy ERP Strangler-Fig &amp; Shadow-Traffic Parity Proxy (.NET 9 · Blazor · Semantic JSON Diff · Auto-Rollback)</p>
+                @if (Proxy.IsConfigured)
+                {
+                    <p>Comparing @Proxy.LegacyUrl (Legacy) with @Proxy.ModernUrl (Modern)</p>
+                }
+                else
+                {
+                    <p><strong>Demo mode:</strong> both backends and their timings are simulated. Set Proxy:LegacyUrl and Proxy:ModernUrl to compare real services.</p>
+                }
             </div>
         </div>
+        @if (!Proxy.IsConfigured)
+        {
         <div class="sk-actions">
             <button class="btn btn-primary" disabled="@_busy" @onclick="() => RunBurstAsync(35)">
-                Send Live Traffic (+35 Reqs)
+                Send Simulated Traffic (+35)
             </button>
             <button class="btn @(_snapshot.DriftBugInjected ? "btn-danger" : "btn-secondary")" disabled="@_busy" @onclick="ToggleDriftBug">
                 @(_snapshot.DriftBugInjected ? "Modern Bug: INJECTED (Click to Fix)" : "Inject Modern Rounding Bug")
@@ -23,19 +35,20 @@
                 Reset
             </button>
         </div>
+        }
     </header>
 
     @if (_snapshot.CircuitTripped)
     {
         <div class="sk-alert">
-            <strong>CIRCUIT BREAKER TRIPPED — AUTO-ROLLBACK ACTIVE:</strong>
+            <strong>CIRCUIT BREAKER TRIPPED, CANARY ROLLED BACK:</strong>
             @(_snapshot.RollbackHistory.FirstOrDefault()?.Reason ?? "Parity fell below threshold; traffic snapped back to 0% Legacy.")
         </div>
     }
 
     <section class="sk-controls">
         <div class="control-block">
-            <label>Canary Traffic Split (Modern .NET 9 Weight): <strong>@(_snapshot.CanaryWeightPercent)% Modern / @(100 - _snapshot.CanaryWeightPercent)% Legacy</strong></label>
+            <label>Canary Traffic Split: <strong>@(_snapshot.CanaryWeightPercent)% Modern / @(100 - _snapshot.CanaryWeightPercent)% Legacy</strong></label>
             <div class="weight-buttons">
                 @foreach (var pct in new[] { 0, 10, 25, 50, 100 })
                 {
@@ -45,7 +58,7 @@
         </div>
         <div class="control-block">
             <label>Auto-Rollback Threshold: <strong>@(_snapshot.MinParityThresholdPercent.ToString("0.0"))% parity</strong></label>
-            <span class="muted">If rolling parity drops below threshold after 10+ requests, traffic snaps to 0% Legacy automatically.</span>
+            <span class="muted">Measured over the last 100 comparisons, after at least 10. Below the threshold, all traffic returns to Legacy.</span>
         </div>
     </section>
 
@@ -63,17 +76,17 @@
         <div class="kpi-card">
             <span class="kpi-label">Legacy Avg Latency</span>
             <span class="kpi-value text-warn">@_snapshot.AvgLegacyLatencyMs.ToString("0.0") ms</span>
-            <span class="kpi-sub">Monolith ERP baseline</span>
+            <span class="kpi-sub">@(Proxy.IsConfigured ? "Measured" : "Simulated")</span>
         </div>
         <div class="kpi-card">
-            <span class="kpi-label">Modern .NET 9 Latency</span>
+            <span class="kpi-label">Modern Avg Latency</span>
             <span class="kpi-value text-ok">@_snapshot.AvgModernLatencyMs.ToString("0.0") ms</span>
-            <span class="kpi-sub">@(SpeedupLabel()) faster than Legacy</span>
+            <span class="kpi-sub">@(Proxy.IsConfigured ? "Measured" : "Simulated")</span>
         </div>
         <div class="kpi-card">
-            <span class="kpi-label">Total Shadowed Reqs</span>
+            <span class="kpi-label">Comparisons</span>
             <span class="kpi-value">@_snapshot.TotalRequests</span>
-            <span class="kpi-sub">@_snapshot.RollbackHistory.Count auto-rollback event(s)</span>
+            <span class="kpi-sub">@_snapshot.RollbackHistory.Count rollback(s) · @_snapshot.ShadowQueueDropped dropped</span>
         </div>
     </section>
 
@@ -82,7 +95,7 @@
             <div class="panel-head">
                 <div>
                     <h2>Live Shadow-Diff Stream</h2>
-                    <span class="panel-sub">Volatile fields (<code>traceId</code>, <code>generatedAtUtc</code>, <code>serverNode</code>) ignored automatically</span>
+                    <span class="panel-sub">Ignored fields: @(string.Join(", ", Coordinator.CurrentPolicy.IgnoredFields.DefaultIfEmpty("none")))</span>
                 </div>
             </div>
             <div class="table-wrap">
@@ -110,7 +123,7 @@
                                 <td class="num mono text-ok">@(item.ModernLatencyMs) ms</td>
                                 <td>
                                     <span class="badge @(item.Verdict == ParityVerdict.ExactMatch ? "badge-ok" : "badge-err")">
-                                        @(item.Verdict == ParityVerdict.ExactMatch ? "Exact Parity" : "Semantic Drift")
+                                        @(item.Verdict switch { ParityVerdict.ExactMatch => "Match", ParityVerdict.ModernFault => "Modern Failed", _ => "Drift" })
                                     </span>
                                 </td>
                                 <td>
@@ -137,13 +150,13 @@
             <div class="panel-head">
                 <div>
                     <h2>Circuit-Breaker &amp; Rollback Log</h2>
-                    <span class="panel-sub">Automated production safety audit trail</span>
+                    <span class="panel-sub">Kept in memory until the app restarts</span>
                 </div>
             </div>
             @if (_snapshot.RollbackHistory.Count == 0)
             {
                 <div class="empty-box">
-                    No rollbacks triggered yet. Click <strong>Inject Modern Rounding Bug</strong> and <strong>Send Live Traffic</strong> to watch the circuit breaker snap traffic back to Legacy automatically.
+                    No rollbacks yet. In demo mode, click <strong>Inject Modern Rounding Bug</strong> and <strong>Send Simulated Traffic</strong> to watch the circuit breaker snap traffic back to Legacy automatically.
                 </div>
             }
             else
@@ -169,7 +182,21 @@
     private MigrationSnapshot _snapshot = default!;
     private bool _busy;
 
+    private Timer? _refresh;
+
     protected override void OnInitialized() => _snapshot = Coordinator.GetSnapshot();
+
+    protected override void OnAfterRender(bool firstRender)
+    {
+        if (!firstRender || !Proxy.IsConfigured) return;
+        _refresh = new Timer(_ => InvokeAsync(() =>
+        {
+            _snapshot = Coordinator.GetSnapshot();
+            StateHasChanged();
+        }), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+    }
+
+    public void Dispose() => _refresh?.Dispose();
 
     private async Task RunBurstAsync(int count)
     {
@@ -201,12 +228,5 @@
         Coordinator.Reset();
         Coordinator.SetCanaryWeight(25);
         _snapshot = Coordinator.GetSnapshot();
-    }
-
-    private string SpeedupLabel()
-    {
-        if (_snapshot.AvgModernLatencyMs <= 0.1) return "—";
-        var ratio = _snapshot.AvgLegacyLatencyMs / _snapshot.AvgModernLatencyMs;
-        return $"{ratio:0.0}x";
     }
 }

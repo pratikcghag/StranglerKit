@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Threading.Channels;
 using StranglerKit.Core.Diff;
 using StranglerKit.Core.Models;
 using StranglerKit.Core.Simulation;
@@ -17,7 +16,7 @@ public sealed record ProxyExecutionResult(
 /// Strangler-Fig &amp; Shadow-Traffic coordinator.
 /// - Routes traffic between Legacy and Modern according to CanaryWeightPercent
 /// - Performs semantic JSON diffing with configurable tolerances &amp; ignored fields
-/// - Protects production with an automatic Circuit-Breaker Rollback if parity drops below threshold
+/// - Rolls the canary back to 0% when parity over the most recent comparisons drops below the threshold
 /// </summary>
 public sealed class ShadowTrafficCoordinator
 {
@@ -25,7 +24,7 @@ public sealed class ShadowTrafficCoordinator
     private readonly SemanticJsonDiffEngine _diffEngine;
     private readonly ConcurrentQueue<ShadowComparisonRecord> _recent = new();
     private readonly ConcurrentQueue<RollbackEvent> _rollbacks = new();
-    private readonly Channel<Func<Task>> _shadowQueue;
+    private readonly Queue<bool> _window = new();
     private readonly object _lock = new();
 
     private MigrationPolicy _policy = new();
@@ -33,6 +32,7 @@ public sealed class ShadowTrafficCoordinator
     private bool _circuitTripped;
     private int _requestSeq;
     private int _totalRequests;
+    private int _latencySamples;
     private int _exactMatches;
     private int _semanticDrifts;
     private int _modernFaults;
@@ -44,10 +44,6 @@ public sealed class ShadowTrafficCoordinator
     {
         _backends = backends;
         _diffEngine = diffEngine;
-        _shadowQueue = Channel.CreateBounded<Func<Task>>(new BoundedChannelOptions(256)
-        {
-            FullMode = BoundedChannelFullMode.DropWrite
-        });
     }
 
     public MigrationPolicy CurrentPolicy
@@ -62,9 +58,16 @@ public sealed class ShadowTrafficCoordinator
             _policy = _policy with { CanaryWeightPercent = Math.Clamp(percent, 0, 100) };
             if (percent > 0)
             {
+                // Judge the new canary on its own traffic, not on what caused the last rollback.
                 _circuitTripped = false;
+                _window.Clear();
             }
         }
+    }
+
+    public void Configure(MigrationPolicy policy)
+    {
+        lock (_lock) _policy = policy;
     }
 
     public void SetAutoRollback(bool enabled, double minParityPercent = 95.0)
@@ -84,14 +87,33 @@ public sealed class ShadowTrafficCoordinator
         lock (_lock) _driftBugInjected = injected;
     }
 
-    public bool TryEnqueueShadowWork(Func<Task> work)
+    /// <summary>Picks the backend for the next request, spreading the canary share evenly.</summary>
+    public TrafficTarget NextTarget()
     {
-        if (_shadowQueue.Writer.TryWrite(work))
-            return true;
-
-        Interlocked.Increment(ref _shadowQueueDropped);
-        return false;
+        lock (_lock)
+        {
+            var weight = _policy.CanaryWeightPercent;
+            return (long)_requestSeq++ * weight % 100 < weight ? TrafficTarget.Modern : TrafficTarget.Legacy;
+        }
     }
+
+    public void RecordDroppedComparison()
+    {
+        lock (_lock) _shadowQueueDropped++;
+    }
+
+    /// <summary>Records a finished comparison. Response bodies are not kept, only the fields that differ.</summary>
+    public void RecordComparison(string route, TrafficTarget servedBy, IReadOnlyList<FieldDiff> differences, long legacyMs, long modernMs) =>
+        RecordOutcome(NewRecord(route, servedBy, differences.Count == 0 ? ParityVerdict.ExactMatch : ParityVerdict.SemanticDrift, legacyMs, modernMs, differences));
+
+    /// <param name="statusCode">The 5xx status, or 0 when Modern did not answer.</param>
+    public void RecordModernFault(string route, int statusCode, long modernMs) =>
+        RecordOutcome(NewRecord(route, TrafficTarget.Legacy, ParityVerdict.ModernFault, 0, modernMs,
+            [new FieldDiff("$status", null, statusCode == 0 ? "no answer" : statusCode.ToString(), "Modern service failed")]));
+
+    private static ShadowComparisonRecord NewRecord(
+        string route, TrafficTarget servedBy, ParityVerdict verdict, long legacyMs, long modernMs, IReadOnlyList<FieldDiff> differences) =>
+        new(Guid.NewGuid(), DateTime.UtcNow, route, string.Empty, servedBy, verdict, legacyMs, modernMs, differences, string.Empty, string.Empty);
 
     public async Task<ProxyExecutionResult> ExecuteAsync(string route, string jobId, CancellationToken ct = default)
     {
@@ -103,9 +125,7 @@ public sealed class ShadowTrafficCoordinator
             injectBug = _driftBugInjected;
         }
 
-        var seq = Interlocked.Increment(ref _requestSeq);
-        var routeToModern = policy.CanaryWeightPercent > 0 && ((seq - 1) % 100) < policy.CanaryWeightPercent;
-        var servedBy = routeToModern ? TrafficTarget.Modern : TrafficTarget.Legacy;
+        var servedBy = NextTarget();
 
         var legacyTask = _backends.CallLegacyAsync(route, jobId, ct);
         var modernTask = _backends.CallModernAsync(route, jobId, injectBug, ct);
@@ -166,6 +186,7 @@ public sealed class ShadowTrafficCoordinator
         lock (_lock)
         {
             _totalRequests = 0;
+            _latencySamples = 0;
             _exactMatches = 0;
             _semanticDrifts = 0;
             _modernFaults = 0;
@@ -174,6 +195,8 @@ public sealed class ShadowTrafficCoordinator
             _shadowQueueDropped = 0;
             _circuitTripped = false;
             _driftBugInjected = false;
+            _requestSeq = 0;
+            _window.Clear();
             _policy = new MigrationPolicy();
             while (_recent.TryDequeue(out _)) { }
             while (_rollbacks.TryDequeue(out _)) { }
@@ -184,12 +207,10 @@ public sealed class ShadowTrafficCoordinator
     {
         lock (_lock)
         {
-            var parity = _totalRequests == 0
-                ? 100.0
-                : Math.Round((double)_exactMatches / _totalRequests * 100.0, 1);
+            var parity = Math.Round(WindowParity(), 1);
 
-            var avgLegacy = _totalRequests == 0 ? 0.0 : Math.Round((double)_totalLegacyLatencyMs / _totalRequests, 1);
-            var avgModern = _totalRequests == 0 ? 0.0 : Math.Round((double)_totalModernLatencyMs / _totalRequests, 1);
+            var avgLegacy = _latencySamples == 0 ? 0.0 : Math.Round((double)_totalLegacyLatencyMs / _latencySamples, 1);
+            var avgModern = _latencySamples == 0 ? 0.0 : Math.Round((double)_totalModernLatencyMs / _latencySamples, 1);
 
             return new MigrationSnapshot(
                 CanaryWeightPercent: _policy.CanaryWeightPercent,
@@ -210,13 +231,21 @@ public sealed class ShadowTrafficCoordinator
         }
     }
 
+    private double WindowParity() =>
+        _window.Count == 0 ? 100.0 : (double)_window.Count(matched => matched) / _window.Count * 100.0;
+
     private void RecordOutcome(ShadowComparisonRecord record)
     {
         lock (_lock)
         {
             _totalRequests++;
-            _totalLegacyLatencyMs += record.LegacyLatencyMs;
-            _totalModernLatencyMs += record.ModernLatencyMs;
+            if (record.Verdict != ParityVerdict.ModernFault)
+            {
+                // A failed call has no comparable pair of timings.
+                _latencySamples++;
+                _totalLegacyLatencyMs += record.LegacyLatencyMs;
+                _totalModernLatencyMs += record.ModernLatencyMs;
+            }
 
             switch (record.Verdict)
             {
@@ -225,15 +254,19 @@ public sealed class ShadowTrafficCoordinator
                 case ParityVerdict.ModernFault: _modernFaults++; break;
             }
 
+            _window.Enqueue(record.Verdict == ParityVerdict.ExactMatch);
+            while (_window.Count > _policy.ParityWindowSize)
+                _window.Dequeue();
+
             _recent.Enqueue(record);
             while (_recent.Count > 50)
                 _recent.TryDequeue(out _);
 
             if (_policy.AutoRollbackEnabled
                 && _policy.CanaryWeightPercent > 0
-                && _totalRequests >= _policy.MinSamplesBeforeRollback)
+                && _window.Count >= _policy.MinSamplesBeforeRollback)
             {
-                var parity = (double)_exactMatches / _totalRequests * 100.0;
+                var parity = WindowParity();
                 if (parity < _policy.MinParityThresholdPercent)
                 {
                     var prevWeight = _policy.CanaryWeightPercent;

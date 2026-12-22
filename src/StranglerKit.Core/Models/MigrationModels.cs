@@ -47,6 +47,9 @@ public sealed record MigrationPolicy
     public int CanaryWeightPercent { get; init; } = 10;
     public double MinParityThresholdPercent { get; init; } = 95.0;
     public int MinSamplesBeforeRollback { get; init; } = 10;
+
+    /// <summary>How many of the latest comparisons count towards parity.</summary>
+    public int ParityWindowSize { get; init; } = 100;
     public bool AutoRollbackEnabled { get; init; } = true;
     public decimal NumericTolerance { get; init; } = 0.00m;
     public IReadOnlySet<string> IgnoredFields { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
